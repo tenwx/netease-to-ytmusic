@@ -1,0 +1,4 @@
+ytmusicapi>=1.10.0
+requests>=2.31.0
+zhconv>=1.4.3
+pypinyin>=0.51.0
