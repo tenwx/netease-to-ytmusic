@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+browser.json
+oauth.json
+migration_progress.json
+matched_songs.csv
+unmatched_songs.csv
+.venv/
+venv/
+.DS_Store
