@@ -113,8 +113,8 @@ class MatchCandidate:
 
 VERSION_PATTERNS = {
     "live": re.compile(r"\b(live|concert|unplugged|session)\b|现场|演唱会|音乐节|live版", re.I),
-    "cover": re.compile(r"(?:^|[^a-z])(cover|tribute|parody)|\b(sheet\s*music|tutorial|lesson|originally\s+perfor?med|made\s+famous|made\s+popular|in\s+the\s+style\s+of|karaoke|party\s+tyme|vocal\s+version)\b|翻唱|致敬版|鼓谱|吉他谱|钢琴谱|简谱|教学|カバー|歌ってみた|弾いてみた|演奏してみた", re.I),
-    "instrumental": re.compile(r"\b(instrumental|karaoke|ktv|off\s*vocal|backing\s*track|minus\s*one)\b|伴奏|纯音乐|消音|卡拉ok|伴唱|カラオケ|オフボーカル|ガイドなし", re.I),
+    "cover": re.compile(r"\b(cover|covered|tribute|parody)\b|\b(sheet\s*music|tutorial|lesson|originally\s+perfor?med|made\s+famous|made\s+popular|in\s+the\s+style\s+of|karaoke|party\s+tyme|vocal\s+version)\b|翻唱|致敬版|鼓谱|吉他谱|钢琴谱|简谱|教学|カバー|歌ってみた|弾いてみた|演奏してみた", re.I),
+    "instrumental": re.compile(r"\b(instrumental|karaoke|ktv|off\s*vocal|backing\s*track|minus\s*one)\b|伴奏|纯音乐|消音|卡拉ok|伴唱|カラオケ|オフボーカル|ガイドなし|ピアノ|オルゴール", re.I),
     "remix": re.compile(r"\b(remix|dj|club\s*mix|bootleg|mashup|slowed|sped\s*up|nightcore|8d)\b|混音|电音版|慢放|加速版", re.I),
     "acoustic": re.compile(r"\b(acoustic|piano\s*ver)\b|木吉他|不插电|钢琴版", re.I),
 }
@@ -136,7 +136,12 @@ def normalize_text(text: str, strip_noise: bool = True) -> str:
     if not text:
         return ""
     s = unicodedata.normalize("NFKC", text)
+    # 折叠重音/变音符号（如 Álvaro -> Alvaro, Élysées -> Elysees），保留 CJK 原字符
+    s = "".join(ch for ch in unicodedata.normalize("NFKD", s) if unicodedata.category(ch) != "Mn")
     s = to_simplified(s).lower().strip()
+    # 折叠英文所有格/缩略撇号（Fool's -> Fools）及常见风格化符号（Ke$ha -> Kesha）
+    s = re.sub(r"(?<=[a-z])['’`](?=[a-z])", "", s)
+    s = re.sub(r"(?<=[a-z])\$(?=[a-z])", "s", s)
     if strip_noise:
         s = NOISE_BRACKETS_RE.sub(" ", s)
         s = FEAT_TAIL_RE.sub("", s)
@@ -239,21 +244,27 @@ def get_latin_aliases(artist: str) -> List[str]:
             return [py_vars[0]]
     return []
 
-def artist_similarity(a: str, b: str) -> float:
-    """
-    歌手专用相似度：对拉丁/英文名强制要求词级重叠或子串包含，
-    避免 "stephen sanchez" 与 "kevin bat" 因共享字母产生 0.33 的虚假高分。
-    """
+def _artist_similarity_core(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
     if a == b or are_artist_aliases(a, b):
         return 1.0
     if not _has_cjk(a) and not _has_cjk(b):
+        ca, cb = a.replace(" ", ""), b.replace(" ", "")
+        if len(ca) >= 6 and len(cb) >= 6:
+            compact_ratio = difflib.SequenceMatcher(None, ca, cb).ratio()
+            if compact_ratio >= 0.86:
+                return compact_ratio
         shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
-        if len(shorter) >= 3 and shorter in longer:
-            return 0.88 + 0.12 * (len(shorter) / len(longer))
-        toks_a = {t for t in a.split() if len(t) >= 2}
-        toks_b = {t for t in b.split() if len(t) >= 2}
+        if len(shorter) >= 3 and re.search(rf"\b{re.escape(shorter)}\b", longer):
+            # 防止短词（如 "ima"）误命中长词尾缀（如 "aoi teshima"），仅在完整词边界匹配且占比合理时放行
+            if len(shorter) >= 5 or len(shorter) / len(longer) >= 0.45:
+                return 0.88 + 0.12 * (len(shorter) / len(longer))
+        stop = {"the", "and", "of", "for", "in", "on", "by", "at", "to", "a", "an", "dj", "mc", "feat", "ft"}
+        raw_a = {t for t in a.split() if len(t) >= 2}
+        raw_b = {t for t in b.split() if len(t) >= 2}
+        toks_a = (raw_a - stop) or raw_a
+        toks_b = (raw_b - stop) or raw_b
         if toks_a and toks_b:
             overlap = toks_a & toks_b
             if not overlap:
@@ -261,8 +272,38 @@ def artist_similarity(a: str, b: str) -> float:
                 best_tok = max(difflib.SequenceMatcher(None, ta, tb).ratio() for ta in toks_a for tb in toks_b)
                 return best_tok * 0.7 if best_tok >= 0.82 else 0.0
             jaccard = len(overlap) / len(toks_a | toks_b)
+            # 两个多词英文歌手仅共享 1 个词（如 Spice Girls vs BFF Girls、Richard Marx vs Cliff Richard）时压低到错配阈值以下
+            if len(overlap) == 1 and len(toks_a) >= 2 and len(toks_b) >= 2:
+                return min(0.32, jaccard)
             return max(jaccard, len(overlap) / min(len(toks_a), len(toks_b)) * 0.85)
+    if _has_cjk(a) and _has_cjk(b):
+        ca, cb = a.replace(" ", ""), b.replace(" ", "")
+        if ca not in cb and cb not in ca and min(len(ca), len(cb)) <= 3 and len(set(ca) & set(cb)) <= 1:
+            return min(0.25, string_similarity(ca, cb))
+        return max(string_similarity(a, b), string_similarity(ca, cb))
     return string_similarity(a, b)
+
+
+def artist_similarity(a: str, b: str) -> float:
+    """
+    歌手专用相似度：对拉丁/英文名强制要求词级重叠或子串包含，
+    避免 "stephen sanchez" 与 "kevin bat" 因共享字母产生 0.33 的虚假高分；
+    同时支持将动态拉取的官方别名组参与模糊相似度比对（如 Kim A Joong vs Kim Ah Joong）。
+    """
+    best = _artist_similarity_core(a, b)
+    if best >= 0.85:
+        return best
+    aliases_a = _ARTIST_ALIAS_LOOKUP.get(a)
+    if aliases_a:
+        for al in aliases_a:
+            if al != a:
+                best = max(best, _artist_similarity_core(al, b))
+    aliases_b = _ARTIST_ALIAS_LOOKUP.get(b)
+    if aliases_b and best < 0.85:
+        for al in aliases_b:
+            if al != b:
+                best = max(best, _artist_similarity_core(a, al))
+    return best
 
 
 def parse_duration_seconds(raw: Any) -> Optional[int]:
@@ -494,11 +535,26 @@ class BestMatcher:
                     matched_scores.append(best_a)
                 # 主歌手权重更高 + 全部歌手平均
                 artist_sim = 0.65 * max(matched_scores) + 0.35 * (sum(matched_scores) / len(matched_scores))
-            # 仅对视频结果允许从标题里匹配歌手（官方 song 的歌手一定在 artists 字段，避免 "Made Popular By X" 蹭分）
+            # 仅对视频结果允许从标题里匹配歌手或官方别名（官方 song 的歌手一定在 artists 字段，避免 "Made Popular By X" 蹭分）
             if result_type == "video":
-                for na in ne_artists_norm:
-                    if len(na) >= 2 and na in yt_norm_title:
+                yt_title_compact = yt_norm_title.replace(" ", "")
+                ne_vid_names = list(ne_artists_norm) + [
+                    normalize_text(al, strip_noise=False)
+                    for al in (track.artist_aliases or [])
+                    if normalize_text(al, strip_noise=False)
+                ]
+                for na in ne_vid_names:
+                    na_compact = na.replace(" ", "")
+                    if (len(na) >= 2 and na in yt_norm_title) or (
+                        len(na_compact) >= 3 and na_compact in yt_title_compact
+                    ):
                         artist_sim = max(artist_sim, 0.85)
+                    elif not _has_cjk(na) and len(na_compact) >= 6:
+                        # 兼容视频标题中的罗马音拼写微差（如 Taeko Onuki vs Taeko Ohnuki）
+                        for seg in yt_norm_variants:
+                            seg_c = seg.replace(" ", "")
+                            if len(seg_c) >= 6 and difflib.SequenceMatcher(None, na_compact, seg_c).ratio() >= 0.86:
+                                artist_sim = max(artist_sim, 0.85)
         else:
             artist_sim = 0.5  # 源数据缺少歌手时不强行扣分
 
@@ -506,13 +562,52 @@ class BestMatcher:
         score += artist_pts
         reasons.append(f"artist:{artist_pts:.1f}")
 
+        # 同歌手 + 同时长下的中文同音异字歌名拼音兜底（如「啦啦啦啦」vs「拉拉拉拉」、「香草吧噗」vs「香草把撲」）
+        dur_close_5s = (
+            track.duration_sec > 0
+            and yt_duration is not None
+            and yt_duration > 0
+            and abs(track.duration_sec - yt_duration) <= 5
+        )
+        if (
+            title_sim < 0.75
+            and artist_sim >= 0.85
+            and dur_close_5s
+            and _has_cjk(track.name)
+            and _has_cjk(yt_title)
+        ):
+            best_py_title = 0.0
+            for nt in ne_clean_titles or ne_norm_titles:
+                ne_pys = to_pinyin_variants(nt)
+                if not ne_pys:
+                    continue
+                for yv in yt_clean_variants or yt_norm_variants:
+                    yt_pys = to_pinyin_variants(yv)
+                    for np_s in ne_pys:
+                        for yp_s in yt_pys:
+                            best_py_title = max(best_py_title, string_similarity(np_s, yp_s))
+            if best_py_title >= 0.88:
+                new_title_sim = max(title_sim, best_py_title * 0.92)
+                score += (new_title_sim - title_sim) * 40.0
+                title_sim = new_title_sim
+                reasons.append(f"pinyin_title:{title_sim * 40.0:.1f}")
+
         # 硬性底线惩罚：避免歌名完全不符（如 Who Says -> Hit The Lights）或同语种歌手完全不符（如 Stephen Sanchez -> Kevin Bat）
         if title_sim < 0.55:
             score -= 25.0
             reasons.append("title_too_low:-25")
 
+        # 若歌手已通过网易云接口或 --aliases-file 拿到官方拉丁/英文艺名，则不再对无关英文歌手放行跨语种豁免
+        has_known_latin_alias = any(bool(get_latin_aliases(a)) for a in track.artists)
+
         if ne_artists_norm and artist_sim < 0.35:
-            cross_script = any(_has_cjk(na) for na in ne_artists_norm) and not any(_has_cjk(ya) for ya in yt_artists_norm)
+            cross_script = (
+                result_type == "song"
+                and not has_known_latin_alias
+                and _has_cjk(track.name)
+                and any(_has_cjk(na) for na in ne_artists_norm)
+                and not any(_has_cjk(ya) for ya in yt_artists_norm)
+            )
             if not cross_script:
                 score -= 28.0
                 reasons.append("artist_mismatch:-28")
@@ -565,13 +660,20 @@ class BestMatcher:
                 or yt_duration is None
                 or abs(track.duration_sec - yt_duration) <= 7
             )
-            relax_re = re.compile(r"relax|lullaby|music\s*box|piano\s*dreams|yurikago|choir", re.I)
+            relax_re = re.compile(r"relax|healing|lullaby|music\s*box|piano\s*dreams|yurikago|choir", re.I)
             yt_artist_joined = " ".join(yt_artists)
+            title_len_ok = any(
+                len(yt_norm_title) <= max(len(nt) * 2.2, len(nt) + 12)
+                for nt in ne_norm_titles
+                if nt
+            )
             if (
                 cross_script_song
+                and not has_known_latin_alias
                 and _has_cjk(track.name)
                 and not relax_re.search(yt_artist_joined)
                 and title_sim >= 0.85
+                and title_len_ok
                 and dur_ok
             ):
                 score += 22.0
@@ -587,8 +689,11 @@ class BestMatcher:
             "live": -18.0,
             "acoustic": -10.0,
         }
+        self_cover_re = re.compile(r"セルフカバー|\bself[-\s]?cover\b", re.I)
         for flag, pen in penalties.items():
             if flag in yt_flags and flag not in ne_flags:
+                if flag == "cover" and artist_sim >= 0.85 and self_cover_re.search(yt_title):
+                    continue
                 score += pen
                 reasons.append(f"unwanted_{flag}:{pen:.0f}")
             elif flag in ne_flags and flag in yt_flags:
@@ -686,30 +791,34 @@ class BestMatcher:
                     return parsed
         return parsed
 
-    def _safe_search(self, query: str, filter_type: str, limit: int) -> List[Dict[str, Any]]:
+    def _raw_songs_search(self, query: str, limit: int) -> List[Dict[str, Any]]:
+        raw = self.yt._send_request(
+            "search",
+            {"query": query, "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D"},
+        )
+        return self._parse_raw_song_items(raw, limit=limit)
+
+    def _safe_search(self, query: str, filter_type: Optional[str], limit: int) -> List[Dict[str, Any]]:
         for attempt in range(3):
             try:
                 if filter_type == "songs" and self._use_raw_songs:
-                    raw = self.yt._send_request(
-                        "search",
-                        {"query": query, "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D"},
-                    )
-                    res = self._parse_raw_song_items(raw, limit=limit)
+                    res = self._raw_songs_search(query, limit=limit)
                 else:
                     res = self.yt.search(query, filter=filter_type, limit=limit) or []
-                    # 若官方曲库搜索返回结果中存在缺失 videoId 的条目（云端 IP 常见），切换为原始 JSON 完整提取
-                    if filter_type == "songs" and res and any(not item.get("videoId") for item in res):
-                        self._use_raw_songs = True
-                        raw = self.yt._send_request(
-                            "search",
-                            {"query": query, "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D"},
-                        )
-                        res = self._parse_raw_song_items(raw, limit=limit)
+                    # 当 ytmusicapi 的 songs 过滤返回空列表（参数/语言分类过滤导致）或存在缺失 videoId 的条目时，
+                    # 自动切用原始 youtubei/v1/search 接口提取 playlistItemData.videoId
+                    if filter_type == "songs" and (not res or any(not item.get("videoId") for item in res)):
+                        raw_res = self._raw_songs_search(query, limit=limit)
+                        if raw_res:
+                            self._use_raw_songs = True
+                            res = raw_res
                 time.sleep(self.delay)
                 return res
             except Exception as exc:
-                wait = 1.5 * (attempt + 1)
-                print(f"   ⚠️ 搜索重试 ({attempt + 1}/3) [{query}]: {exc}，等待 {wait:.1f}s...", file=sys.stderr)
+                is_rate_limit = isinstance(exc, json.JSONDecodeError) or "429" in str(exc) or "403" in str(exc)
+                wait = (3.0 * (2 ** attempt)) if is_rate_limit else (1.5 * (attempt + 1))
+                hint = " (疑似触发 YouTube 限流)" if is_rate_limit else ""
+                print(f"   ⚠️ 搜索重试 ({attempt + 1}/3) [{query}]{hint}: {exc}，等待 {wait:.1f}s...", file=sys.stderr)
                 time.sleep(wait)
         return []
 
@@ -782,6 +891,32 @@ class BestMatcher:
             alt_query = f"{track.aliases[0]} {primary_artist}".strip()
             evaluate(self._safe_search(alt_query, "songs", limit=5), "song")
             best = max(candidates.values(), key=lambda c: c.score) if candidates else None
+
+        # 第一阶段原始接口补捞：若标准 ytmusicapi songs 搜索未拿到可靠官方音频且尚未启用原始提取，
+        # 补查一次原始 songs 接口（可捞回被 playNavigationEndpoint 缺失或新 params 过滤掉的官方音频）
+        if (best is None or best.score < 70.0) and not self._use_raw_songs:
+            try:
+                raw_hits = self._raw_songs_search(base_query, limit=20)
+                time.sleep(self.delay)
+            except Exception:
+                raw_hits = []
+            if raw_hits:
+                prev_best_score = best.score if best else -1.0
+                evaluate(raw_hits, "song")
+                best = max(candidates.values(), key=lambda c: c.score) if candidates else None
+                if best and best.score >= 70.0 and best.score > prev_best_score:
+                    self._use_raw_songs = True
+
+        # 第一阶段补充：若 songs 分区仍未拿到可靠官方音频（< 70 分），用综合搜索 (filter=None) 捞取 Top result / Songs 官方音频
+        if best is None or best.score < 70.0:
+            unfiltered = self._safe_search(base_query, None, limit=12)
+            song_hits = [
+                it for it in unfiltered
+                if it.get("resultType") == "song" and it.get("videoId")
+            ]
+            if song_hits:
+                evaluate(song_hits, "song")
+                best = max(candidates.values(), key=lambda c: c.score) if candidates else None
 
         # 第二阶段：仅当官方曲库没有可靠匹配（< 70 分）时，才回退搜索 YouTube 视频 (videos)
         if best is None or best.score < 70.0:
@@ -891,9 +1026,81 @@ def add_items_with_retry(yt: YTMusic, playlist_id: str, video_ids: List[str]) ->
     return added
 
 
+def upgrade_playlist_videos(
+    yt: YTMusic,
+    playlist_id: str,
+    matcher: BestMatcher,
+    dry_run: bool = False,
+    min_upgrade_score: float = 78.0,
+) -> Tuple[int, int]:
+    """
+    扫描已有 YouTube Music 歌单中的普通视频 (UGC/OMV 或无专辑信息条目)，
+    尝试匹配高置信官方音频 (song) 并原位替换，保持原有歌单顺序不变。
+    返回 (upgraded_count, scanned_video_count)。
+    """
+    pl = yt.get_playlist(playlist_id, limit=2000)
+    tracks = pl.get("tracks") or []
+    video_items = [
+        (pos, item)
+        for pos, item in enumerate(tracks, start=1)
+        if item.get("videoId") and not item.get("album")
+    ]
+    print(f"🔍 歌单共 {len(tracks)} 首，其中 {len(video_items)} 首为视频/无专辑条目，开始尝试升级官方音频...")
+    upgraded = 0
+    for pos, item in video_items:
+        old_vid = item["videoId"]
+        old_set_vid = item.get("setVideoId")
+        title = item.get("title") or ""
+        artists = [a.get("name", "") for a in (item.get("artists") or []) if a.get("name")]
+        dur_sec = item.get("duration_seconds") or parse_duration_seconds(item.get("duration") or "") or 0
+        pseudo_track = NetEaseTrack(
+            track_id=0,
+            name=title,
+            artists=artists,
+            album="",
+            duration_ms=int(dur_sec) * 1000,
+        )
+        accepted, _ = matcher.find_best_match(pseudo_track)
+        if not accepted or accepted.result_type != "song" or accepted.score < min_upgrade_score or accepted.video_id == old_vid:
+            continue
+        if dry_run:
+            upgraded += 1
+            print(f"  [Dry-Run #{pos}] {title} ({old_vid}) => ({accepted.score:.1f}分 | song) {accepted.title} - {', '.join(accepted.artists)} ({accepted.video_id})")
+            continue
+        add_res = yt.add_playlist_items(playlist_id, [accepted.video_id], duplicates=True)
+        if not isinstance(add_res, dict) or add_res.get("status") != "STATUS_SUCCEEDED":
+            continue
+        new_set_vid = next(
+            (ev.get("setVideoId") for ev in add_res.get("playlistEditResults", []) if ev.get("videoId") == accepted.video_id and ev.get("setVideoId")),
+            None,
+        )
+        if not new_set_vid or not old_set_vid:
+            continue
+        yt.edit_playlist(playlist_id, moveItem=(new_set_vid, old_set_vid))
+        time.sleep(0.35)
+        yt.remove_playlist_items(playlist_id, [{"videoId": old_vid, "setVideoId": old_set_vid}])
+        time.sleep(0.35)
+        upgraded += 1
+        print(f"  [✅ 已原位升级 #{pos}] {title} ({old_vid}) => {accepted.title} - {', '.join(accepted.artists)} ({accepted.video_id})")
+    return upgraded, len(video_items)
+
+
+def _resolve_aliases_path(cli_value: str) -> Optional[Path]:
+    """优先使用 --aliases-file；未指定时自动探测当前目录或脚本目录下的 aliases.json / aliases.example.json。"""
+    if cli_value:
+        return Path(cli_value)
+    script_dir = Path(__file__).resolve().parent
+    for base in (Path.cwd(), script_dir):
+        for fname in ("aliases.json", "aliases.example.json"):
+            cand = base / fname
+            if cand.exists() and cand.is_file():
+                return cand
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="将网易云音乐「我喜欢的音乐」精准匹配并迁移至 YouTube Music")
-    src_group = parser.add_mutually_exclusive_group(required=True)
+    src_group = parser.add_mutually_exclusive_group(required=False)
     src_group.add_argument("--playlist-id", type=int, help="网易云歌单 ID（URL 中 id= 后面的数字）")
     src_group.add_argument("--netease-uid", type=int, help="网易云用户 UID（自动查找其「我喜欢的音乐」歌单）")
 
@@ -909,8 +1116,29 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="仅匹配与导出报告，不实际写入 YouTube Music")
     parser.add_argument("--progress-file", default="migration_progress.json", help="断点续传进度文件路径")
     parser.add_argument("--aliases-file", default="", help="可选：外部自定义歌手别名 JSON 文件路径")
+    parser.add_argument("--upgrade-videos", action="store_true", help="扫描指定 --yt-playlist-id 中的视频条目并原位升级为官方音频")
 
     args = parser.parse_args()
+
+    if args.upgrade_videos:
+        if not args.yt_playlist_id:
+            parser.error("--upgrade-videos 模式必须同时指定 --yt-playlist-id")
+        auth_path = Path(args.auth)
+        if not auth_path.exists():
+            print(f"❌ 找不到认证文件: {auth_path}", file=sys.stderr)
+            sys.exit(1)
+        yt = YTMusic(str(auth_path))
+        aliases_path = _resolve_aliases_path(args.aliases_file)
+        if aliases_path:
+            loaded_n = load_external_aliases(aliases_path)
+            print(f"📖 已从 {aliases_path.name} 加载 {loaded_n} 组歌手别名。")
+        matcher = BestMatcher(yt=yt, min_score=args.min_score, delay=args.delay)
+        upgraded, total_vids = upgrade_playlist_videos(yt, args.yt_playlist_id, matcher, dry_run=args.dry_run)
+        print(f"🎉 视频升级完成：共扫描 {total_vids} 首视频，成功{'可' if args.dry_run else ''}原位升级 {upgraded} 首官方音频。")
+        return
+
+    if not args.playlist_id and not args.netease_uid:
+        parser.error("必须指定 --playlist-id 或 --netease-uid（除非使用 --upgrade-videos 模式）")
 
     # 1. 拉取网易云歌曲
     ne = NetEaseClient(cookie=args.cookie)
@@ -962,7 +1190,7 @@ def main() -> None:
         else:
             print(f"📂 使用目标 YouTube Music 歌单 ID: {target_playlist_id}，正在读取已有曲目以防重复...")
             try:
-                pl_info = yt.get_playlist(target_playlist_id, limit=None)
+                pl_info = yt.get_playlist(target_playlist_id, limit=2000)
                 for item in pl_info.get("tracks") or []:
                     if item.get("videoId"):
                         existing_video_ids.add(item["videoId"])
@@ -971,9 +1199,10 @@ def main() -> None:
                 print(f"   ⚠️ 读取目标歌单已有曲目失败（将继续执行）: {exc}", file=sys.stderr)
 
     # 4. 逐首匹配 + 批量写入
-    if args.aliases_file:
-        loaded_n = load_external_aliases(Path(args.aliases_file))
-        print(f"📖 已从外部配置加载 {loaded_n} 组自定义歌手别名。")
+    aliases_path = _resolve_aliases_path(args.aliases_file)
+    if aliases_path:
+        loaded_n = load_external_aliases(aliases_path)
+        print(f"📖 已从 {aliases_path.name} 加载 {loaded_n} 组歌手别名。")
     alias_cache = progress.setdefault("artist_alias_cache", {})
     matcher = BestMatcher(yt=yt, min_score=args.min_score, delay=args.delay, ne_client=ne, artist_alias_cache=alias_cache)
     pending_video_ids: List[str] = []
